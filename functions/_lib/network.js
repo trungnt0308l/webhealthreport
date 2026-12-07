@@ -89,8 +89,12 @@ export async function serviceFetch(value, options = {}, { hosts, limit = 1024 * 
 
 export async function dnsQuery(host, type, signal) {
   const response = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`, {
-    headers: { Accept: 'application/dns-json' }, redirect: 'error', signal,
+    headers: { Accept: 'application/dns-json' }, redirect: 'manual', signal,
   });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel();
+    throw new Error('DNS redirect refused');
+  }
   if (!response.ok || !/application\/(?:dns-)?json/i.test(response.headers.get('content-type') || '')) throw new Error('DNS unavailable');
   return JSON.parse(new TextDecoder().decode(await readLimited(response, 32768, signal)));
 }
