@@ -20,6 +20,8 @@ import { onRequestPost as activate } from '../../functions/api/paypal/subscripti
 import { onRequestPost as startScan } from '../../functions/api/scans/index.js';
 import { onRequestPost as captureOrder } from '../../functions/api/paypal/order/capture.js';
 import { onRequestDelete as removeUserSite } from '../../functions/api/user/sites/[id].js';
+import { onRequestPost as suppressUserIssue } from '../../functions/api/user/sites/[id]/suppressions.js';
+import { onRequestPost as suppressAdminIssue } from '../../functions/api/monitored-sites/[id]/suppressions.js';
 import { onRequestPost as createSubscription, onRequestDelete as cancelSubscription } from '../../functions/api/paypal/subscription/index.js';
 import { monitoringAllowed } from '../../functions/_lib/entitlements.js';
 import { processBatch } from '../../functions/_lib/scan-engine.js';
@@ -195,28 +197,58 @@ describe('production security boundaries', () => {
       }
     }
   });
-  it('returns 404 for private report/status/mail access without disclosing validation rules', async () => {
+  it('shares restricted reports while retaining authorization for status and email actions', async () => {
     await seedScan();
     for (const token of [undefined, 'invalid', jwt({ sub: 'other-owner' })]) {
-      for (const handler of [report, status]) {
-        const response = await handler(ctx('/api/scans/private-scan/report', { token }));
-        assert.equal(response.status, 404); assert.ok(!(await response.text()).includes('PRIVATE-RECORD'));
-      }
+      const response = await report(ctx('/api/scans/private-scan/report', { token }));
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).canSuppress, false);
+      const progress = await status(ctx('/api/scans/private-scan/status', { token }));
+      assert.equal(progress.status, 404);
+      assert.deepEqual(await progress.json(), { error: 'Scan not found' });
       assert.equal((await mail(ctx('/api/scans/private-scan/email-report', { method: 'POST', token, body: '{' }))).status, 404);
     }
     assert.equal((await report(ctx('/api/scans/private-scan/report', { token: jwt() }))).status, 200);
     assert.equal((await report(ctx('/api/scans/private-scan/report', { token: 'fixture-admin' }))).status, 200);
   });
-  it('retains ownership after monitored-site deletion; public scans remain shareable', async () => {
+  it('keeps reports public after monitored-site deletion while retaining action ownership', async () => {
     await seedScan();
     await db.prepare("INSERT INTO monitored_sites (id, url, base_domain, emails, next_scan_at, created_at, user_id) VALUES ('site', 'https://example.com', 'example.com', '[]', 1, 1, 'owner')").run();
     await db.prepare("UPDATE scans SET site_id = 'site' WHERE id = 'private-scan'").run();
     await deleteMonitoredSite(db, 'site', { userId: 'owner' });
-    assert.equal((await report(ctx('/api/scans/private-scan/report'))).status, 404);
+    assert.equal((await report(ctx('/api/scans/private-scan/report'))).status, 200);
+    assert.equal((await status(ctx('/api/scans/private-scan/status'))).status, 404);
     assert.equal((await report(ctx('/api/scans/private-scan/report', { token: jwt() }))).status, 200);
+    assert.equal((await db.prepare("SELECT access_owner_id FROM scans WHERE id = 'private-scan'").first()).access_owner_id, 'owner');
     await seedScan('public', null, 'public-scan');
     const c = ctx('/api/scans/public-scan/report'); c.params.id = 'public-scan';
     const response = await report(c); assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'no-store');
+    const summary = await response.json(); assert.equal(summary.canEmail, true); assert.equal(summary.canSuppress, false);
+  });
+  it('allows only owners/admins to manage a publicly readable monitored report', async () => {
+    await seedScan();
+    await db.prepare("INSERT INTO monitored_sites (id, url, base_domain, emails, next_scan_at, created_at, user_id) VALUES ('site', 'https://example.com', 'example.com', '[]', 1, 1, 'owner')").run();
+    await db.prepare("UPDATE scans SET site_id = 'site' WHERE id = 'private-scan'").run();
+    for (const [token, allowed] of [[undefined, false], ['invalid', false], [jwt({ sub: 'other-owner' }), false], [jwt(), true], ['fixture-admin', true]]) {
+      const response = await report(ctx('/api/scans/private-scan/report', { token }));
+      assert.equal(response.status, 200);
+      const summary = await response.json();
+      assert.equal(summary.baseDomain, 'example.com');
+      assert.equal(summary.siteId, 'site');
+      assert.equal(summary.canSuppress, allowed);
+      assert.equal(summary.canEmail, false);
+    }
+    const suppress = (handler, token, prefix) => {
+      const c = ctx(`/api/${prefix}/site/suppressions`, { method: 'POST', token, body: { issueType: 'missing_title' } });
+      c.params.id = 'site'; return handler(c);
+    };
+    assert.equal((await suppress(suppressUserIssue, undefined, 'user/sites')).status, 401);
+    assert.equal((await suppress(suppressUserIssue, jwt({ sub: 'other-owner' }), 'user/sites')).status, 404);
+    assert.equal((await suppress(suppressAdminIssue, undefined, 'monitored-sites')).status, 403);
+    assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM suppressed_issues').first()).n, 0);
+    assert.equal((await suppress(suppressUserIssue, jwt(), 'user/sites')).status, 200);
+    assert.equal((await suppress(suppressAdminIssue, 'fixture-admin', 'monitored-sites')).status, 200);
+    assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM suppressed_issues').first()).n, 1);
   });
   it('rate-limits atomically across concurrent requests', async () => {
     const results = await Promise.all(Array.from({ length: 20 }, () => rateLimit(new Request(origin), env, 'fixture', 5)));

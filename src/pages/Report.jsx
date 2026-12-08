@@ -120,7 +120,7 @@ function CopyCell({ urlKey, url, maxLen = 60, copiedId, onCopy }) {
   );
 }
 
-function IssueTable({ issues: initialIssues, pages, siteId, token, report }) {
+function IssueTable({ issues: initialIssues, pages, siteId, token, canSuppress, isAdmin, report }) {
   const [issues, setIssues] = useState(initialIssues);
   const [copiedId, setCopiedId] = useState(null);
   const [suppressingId, setSuppressingId] = useState(null);
@@ -142,7 +142,7 @@ function IssueTable({ issues: initialIssues, pages, siteId, token, report }) {
     setSuppressError(null);
     setIssues(prev => prev.filter(i => i.id !== issue.id)); // optimistic hide
     try {
-      await addSuppression(token, siteId, issue.type, issue.targetUrl || '');
+      await addSuppression(token, siteId, issue.type, issue.targetUrl || '', isAdmin);
     } catch {
       setIssues(initialIssues); // restore on error
       setSuppressError('Could not hide this issue. Please try again.');
@@ -175,8 +175,7 @@ function IssueTable({ issues: initialIssues, pages, siteId, token, report }) {
     downloadCsv(`${report.baseDomain}-issues-${date}.csv`, headers, rows);
   }
 
-  const showSuppressCol = siteId !== undefined; // show column for any monitored-site report
-  const canSuppress = siteId && token;
+  const showSuppressCol = !!canSuppress;
 
   const groups = [
     { label: 'Critical', items: issues.filter(i => i.severity === 'critical') },
@@ -249,24 +248,14 @@ function IssueTable({ issues: initialIssues, pages, siteId, token, report }) {
                       </td>
                       {showSuppressCol && (
                         <td className="px-4 py-3 text-right">
-                          {canSuppress ? (
-                            <button
-                              onClick={() => handleSuppress(issue)}
-                              disabled={suppressingId === issue.id}
-                              className="text-xs text-slate-400 hover:text-red-500 transition-colors disabled:opacity-40"
-                              title="Mark as false positive — hide from future reports"
-                            >
-                              {suppressingId === issue.id ? 'Hiding…' : 'Not an issue'}
-                            </button>
-                          ) : (
-                            <button
-                              disabled
-                              className="text-xs text-slate-300 cursor-default"
-                              title="Sign in to suppress false positives"
-                            >
-                              Not an issue
-                            </button>
-                          )}
+                          <button
+                            onClick={() => handleSuppress(issue)}
+                            disabled={suppressingId === issue.id}
+                            className="text-xs text-slate-400 hover:text-red-500 transition-colors disabled:opacity-40"
+                            title="Mark as false positive — hide from future reports"
+                          >
+                            {suppressingId === issue.id ? 'Hiding…' : 'Not an issue'}
+                          </button>
                         </td>
                       )}
                     </tr>
@@ -405,28 +394,40 @@ function WeeklyMonitoringCta() {
 
 export default function Report() {
   const { id } = useParams();
-  const { isAuthenticated, isLoading, getAccessTokenSilently, loginWithRedirect, user } = useAuth0();
+  const { isAuthenticated, isLoading, getAccessTokenSilently, user } = useAuth0();
   const [adminKey] = useAdmin();
   const [report, setReport] = useState(null);
   const [error, setError] = useState('');
   const [token, setToken] = useState(null);
+  const [canSuppress, setCanSuppress] = useState(false);
 
   useEffect(() => {
-    if (isLoading) return;
     let active = true;
     setReport(null);
     setError('');
-    (async () => {
-      const bearer = adminKey || (isAuthenticated ? await getAccessTokenSilently() : null);
-      if (active) setToken(bearer);
-      return getScanReport(id, bearer);
-    })()
+    getScanReport(id)
       .then(data => {
         if (!active) return;
         if (data) setReport(data);
         else setError('Report not ready yet.');
       })
-      .catch(() => { if (active) setError('Report unavailable. Sign in to the owning account, or open it from the admin dashboard.'); });
+      .catch(() => { if (active) setError('Report unavailable. Check the link or try again later.'); });
+    return () => { active = false; };
+  }, [id]);
+
+  useEffect(() => {
+    let active = true;
+    setToken(null);
+    setCanSuppress(false);
+    if (!adminKey && (isLoading || !isAuthenticated)) return;
+    (async () => {
+      const bearer = adminKey || await getAccessTokenSilently();
+      const data = await getScanReport(id, bearer);
+      if (active) {
+        setToken(bearer);
+        setCanSuppress(data?.canSuppress === true);
+      }
+    })().catch(() => { /* Optional management access must never block the public report. */ });
     return () => { active = false; };
   }, [id, isLoading, isAuthenticated, getAccessTokenSilently, adminKey]);
 
@@ -442,8 +443,6 @@ export default function Report() {
       <div className="min-h-screen flex items-center justify-center">
         <div className="card text-center max-w-sm">
           <p className="text-slate-600 mb-4">{error}</p>
-          {!isAuthenticated && <button className="btn-primary mb-4" onClick={() => loginWithRedirect({ appState: { returnTo: `/report/${id}` } })}>Sign in</button>}
-          <Link to="/monitor" className="block text-brand-600 text-sm mb-4">Open admin dashboard</Link>
           <Link to="/" className="text-brand-600 text-sm hover:underline">← Start a new scan</Link>
         </div>
       </div>
@@ -541,7 +540,9 @@ export default function Report() {
             issues={report.issues}
             pages={report.pages}
             siteId={report.siteId}
-            token={adminKey ? null : token}
+            token={token}
+            canSuppress={canSuppress}
+            isAdmin={!!adminKey}
             report={report}
           />
         )}

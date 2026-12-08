@@ -4,6 +4,7 @@ Current index:
 - [Monitoring job deletion and foreign keys](#monitoring-job-deletion-and-foreign-keys) (2026-10-27)
 - [Verify cryptography in workerd and retire old hosts](#verify-cryptography-in-workerd-and-retire-old-hosts) (2026-11-24)
 - [Payment approval is an entitlement boundary](#payment-approval-is-an-entitlement-boundary) (2026-11-24)
+- [Public report links are a separate access contract](#public-report-links-are-a-separate-access-contract) (2026-12-08)
 
 ## Monitoring job deletion and foreign keys
 
@@ -30,3 +31,11 @@ Cause: PayPal accepted a quantity revision request before the buyer approved it,
 Prevention: serialize user billing writes; keep captured additions pending until a fresh provider read confirms effective quantity; persist input and approval work across retries/reloads. Block overlapping changes and retained-site reactivation. Enforce entitlement at cron selection, shared processing and email completion. Preserve terminal reports before evaluating whether further work is allowed, and fence stale signed billing events.
 
 Regression checks: real local D1 tests cover expired states, retained jobs, concurrent distinct orders, unapproved revisions, atomic rollback/retry, stable capture idempotency, stale activation events and terminal-report retention. Browser checks verify the approval redirect and pending state after reload. Keep real-money approval validation separate from controlled fixtures and report its absence.
+
+## Public report links are a separate access contract
+
+Cause: hardening applied the scan-processing authorization filter to report reads and defaulted every historical scan to restricted. Existing public report links and weekly report links then required login. The browser also waited for Auth0 initialization/token acquisition before fetching any report, so auth failures could block otherwise public data. These were product access changes, not just security controls; the user confirmed that all report links must be public.
+
+Prevention: separate public report reads by opaque ID from scan processing, email sending and protected account/site mutations. Preserve ownership fields for those actions instead of widening stored scan scopes. Load the public report independently of authentication, then obtain optional management permissions without clearing successful data. Keep no-store, no-referrer and noindex policies and require authorization again inside every mutation handler.
+
+Regression checks: [runtime security tests](../tests/runtime/security.test.js) reproduce the old 404 and verify historical, monitored and retained reports in the built Pages Worker with disposable D1, plus live overlays, missing/readiness responses, route policy and denied anonymous mutations. [API boundary tests](../tests/api/security-boundaries.test.js) pair public reads with denied foreign-owner mutations and successful owner/admin mutations. [Browser tests](../tests/security.spec.js) verify anonymous reports, delayed Auth0 initialization, failed/stalled token acquisition, and owner/admin management through the correct endpoints.

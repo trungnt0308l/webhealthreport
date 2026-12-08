@@ -207,8 +207,8 @@ export async function emailReport(scanId, email) {
   return res.json();
 }
 
-export async function addSuppression(token, siteId, issueType, targetUrl) {
-  const res = await fetch(`${BASE}/user/sites/${siteId}/suppressions`, {
+export async function addSuppression(token, siteId, issueType, targetUrl, admin = false) {
+  const res = await fetch(`${BASE}/${admin ? 'monitored-sites' : 'user/sites'}/${siteId}/suppressions`, {
     method: 'POST',
     headers: bearerHeaders(token, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({ issueType, targetUrl }),
